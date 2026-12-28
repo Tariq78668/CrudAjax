@@ -1,98 +1,130 @@
-﻿using AjaxCRUD.Data;
-using AjaxCRUD.Models;
-using Newtonsoft.Json;
-using System;
-using System.Collections.Generic;
 using System.Linq;
-using System.Web;
+using System.Net;
 using System.Web.Mvc;
+using AjaxCRUD.Data;
+using AjaxCRUD.Models;
 
 namespace AjaxCRUD.Controllers
 {
     public class HomeController : Controller
     {
-        StudentDataEntities studentDataEntities = new StudentDataEntities();
+        private readonly StudentDataEntities _db = new StudentDataEntities();
 
-
+        [HttpGet]
         public ActionResult Index()
         {
-            List<tbldepartment> DeptList = studentDataEntities.tbldepartments.ToList();
-            ViewBag.ListOfDepartment = new SelectList(DeptList, "DepartmentID", "DepartmentName");
+            var departments = _db.tbldepartments.OrderBy(d => d.DepartmentName).ToList();
+            ViewBag.ListOfDepartment = new SelectList(departments, "DepartmentID", "DepartmentName");
             return View();
         }
 
+        [HttpGet]
         public JsonResult GetStudentList()
         {
-            
-            List<StudentViewModel> StuList = studentDataEntities.tblStudents.Where(x => x.IsDeleted == false).Select(x => new StudentViewModel
-            {
-                StudentID = x.StudentID,
-                StudentName = x.StudentName,
-                Email = x.Email,
-                DepartmentName = x.tbldepartment.DepartmentName
-            }).ToList();
-
-            return Json(StuList, JsonRequestBehavior.AllowGet);
+            return Json(ActiveStudents().OrderBy(s => s.StudentID).ToList(), JsonRequestBehavior.AllowGet);
         }
 
-        public JsonResult GetStudentById(int StudentId)
+        [HttpGet]
+        public ActionResult GetStudentById(int studentId)
         {
-            tblStudent model = studentDataEntities.tblStudents.Where(x => x.StudentID == StudentId).SingleOrDefault();
-            string value = string.Empty;
-            value = JsonConvert.SerializeObject(model, Formatting.Indented, new JsonSerializerSettings
+            var student = ActiveStudents().SingleOrDefault(s => s.StudentID == studentId);
+            if (student == null)
             {
-                ReferenceLoopHandling = ReferenceLoopHandling.Ignore
-            });
-            return Json(value, JsonRequestBehavior.AllowGet);
+                return Error(HttpStatusCode.NotFound, "This student no longer exists.");
+            }
+
+            return Json(student, JsonRequestBehavior.AllowGet);
         }
 
-        public JsonResult SaveDataInDatabase(StudentViewModel model)
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public ActionResult SaveDataInDatabase(StudentViewModel model)
         {
-            var result = false;
-            try
+            if (!ModelState.IsValid)
             {
-                if (model.StudentID > 0)
+                var messages = ModelState.Values.SelectMany(v => v.Errors).Select(e => e.ErrorMessage);
+                return Error(HttpStatusCode.BadRequest, string.Join(" ", messages));
+            }
+
+            if (model.DepartmentID != null && !_db.tbldepartments.Any(d => d.DepartmentID == model.DepartmentID))
+            {
+                return Error(HttpStatusCode.BadRequest, "This department no longer exists.");
+            }
+
+            tblStudent student;
+            if (model.StudentID > 0)
+            {
+                student = FindActive(model.StudentID);
+                if (student == null)
                 {
-                    tblStudent Stu = studentDataEntities.tblStudents.SingleOrDefault(x => x.IsDeleted == false && x.StudentID == model.StudentID);
-                    Stu.StudentName = model.StudentName;
-                    Stu.Email = model.Email;
-                    Stu.DepartmentID = model.DepartmentID;
-                    studentDataEntities.SaveChanges();
-                    result = true;
-                }
-                else
-                {
-                    tblStudent Stu = new tblStudent();
-                    Stu.StudentName = model.StudentName;
-                    Stu.Email = model.Email;
-                    Stu.DepartmentID = model.DepartmentID;
-                    Stu.IsDeleted = false;
-                    studentDataEntities.tblStudents.Add(Stu);
-                    studentDataEntities.SaveChanges();
-                    result = true;
+                    return Error(HttpStatusCode.NotFound, "This student no longer exists.");
                 }
             }
-            catch (Exception ex)
+            else
             {
-                throw ex;
+                student = new tblStudent { IsDeleted = false };
+                _db.tblStudents.Add(student);
             }
 
-            return Json(result, JsonRequestBehavior.AllowGet);
+            student.StudentName = model.StudentName;
+            student.Email = model.Email;
+            student.DepartmentID = model.DepartmentID;
+            _db.SaveChanges();
+
+            return Json(true);
         }
 
-        public JsonResult DeleteStudentRecord(int StudentId)
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public ActionResult DeleteStudentRecord(int studentId)
         {
-            bool result = false;
-            tblStudent Stu = studentDataEntities.tblStudents.SingleOrDefault(x => x.IsDeleted == false && x.StudentID == StudentId);
-            if (Stu != null)
+            var student = FindActive(studentId);
+            if (student == null)
             {
-                Stu.IsDeleted = true;
-                studentDataEntities.SaveChanges();
-                result = true;
+                return Error(HttpStatusCode.NotFound, "This student no longer exists.");
             }
 
-            return Json(result, JsonRequestBehavior.AllowGet);
+            // Students are only marked as deleted, so the record can be brought back.
+            student.IsDeleted = true;
+            _db.SaveChanges();
+
+            return Json(true);
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _db.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private tblStudent FindActive(int studentId)
+        {
+            return _db.tblStudents.SingleOrDefault(s => s.IsDeleted == false && s.StudentID == studentId);
+        }
+
+        private IQueryable<StudentViewModel> ActiveStudents()
+        {
+            return _db.tblStudents
+                .Where(s => s.IsDeleted == false)
+                .Select(s => new StudentViewModel
+                {
+                    StudentID = s.StudentID,
+                    StudentName = s.StudentName,
+                    Email = s.Email,
+                    DepartmentID = s.DepartmentID,
+                    DepartmentName = s.tbldepartment.DepartmentName
+                });
+        }
+
+        private JsonResult Error(HttpStatusCode status, string message)
+        {
+            Response.StatusCode = (int)status;
+            Response.TrySkipIisCustomErrors = true;
+            return Json(new { message }, JsonRequestBehavior.AllowGet);
+        }
     }
 }
